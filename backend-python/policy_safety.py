@@ -175,8 +175,8 @@ def observe_public_text(conn, subject, target_type, target_id, text):
 def install_policy_safety(app, db, authenticate):
     router = APIRouter(prefix="/api/v1")
 
-    def identity(authorization):
-        return authenticate(authorization)[0]["id"]
+    def identity(authorization, *, enrollment=False):
+        return authenticate(authorization, enrollment=enrollment)[0]["id"]
 
     def staff(conn, uid, role):
         if not conn.execute(
@@ -202,13 +202,13 @@ def install_policy_safety(app, db, authenticate):
 
     @router.get("/policies/status")
     def status(authorization: str | None = Header(default=None)):
-        uid = identity(authorization)
+        uid = identity(authorization, enrollment=True)
         with db() as conn:
             return policy_status(conn, uid)
 
     @router.post("/policies/accept")
     def accept(payload: Acceptance, authorization: str | None = Header(default=None)):
-        uid = identity(authorization)
+        uid = identity(authorization, enrollment=True)
         if payload.accepted is not True:
             raise HTTPException(422, "Explicit agreement is required")
         with db() as conn:

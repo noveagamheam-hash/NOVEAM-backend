@@ -29,6 +29,7 @@ from psycopg.rows import dict_row
 import policy_safety
 import account_security
 from onboarding_backend import initialize_onboarding_database, install_onboarding_routes
+from professional_identity import initialize_professional_identity, validate_identity, save_identity, read_identity
 from push_backend import initialize_push_database, install_push_routes, enqueue_push, push_worker
 from psycopg import sql as pg_sql
 import time
@@ -713,6 +714,9 @@ class ExploreInterests(NoveamModel):
 
 
 class RegisterRequest(NoveamModel):
+    professional_category_id: int | None = Field(default=None, gt=0, strict=True)
+    professional_subcategory_id: int | None = Field(default=None, gt=0, strict=True)
+    cinema_industry_id: int | None = Field(default=None, gt=0, strict=True)
     username: str = Field(default="", max_length=40)
     full_name: str = Field(default="", max_length=100)
     display_name: str = Field(default="", max_length=100)
@@ -1150,7 +1154,7 @@ def create_session(user_id: int, *, verified=False, remember=False) -> str:
 
 
 @logged_operation
-def authenticate_session(authorization: Optional[str], *, protected=False, enrollment=False):
+def authenticate_session(authorization: Optional[str], *, protected=False, enrollment=False, onboarding=False):
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Authentication required")
     token = account_security.digest(authorization[7:].strip())
@@ -1166,6 +1170,12 @@ def authenticate_session(authorization: Optional[str], *, protected=False, enrol
             raise HTTPException(403, "MFA enrollment required")
         if protected and policy_safety.ENABLED:
             policy_safety.check_access(conn, row["id"])
+        if protected and not onboarding:
+            progress = conn.execute(
+                "SELECT completed_at FROM user_onboarding WHERE user_id=%s", (row["id"],)
+            ).fetchone()
+            if not progress or progress["completed_at"] is None:
+                raise HTTPException(428, {"code": "ONBOARDING_REQUIRED", "next": "/visitor/onboarding.html"})
     return row, token
 
 
@@ -1173,10 +1183,20 @@ def current_user(authorization: Optional[str]):
     return authenticate_session(authorization, protected=True)
 
 
+def onboarding_user(authorization: Optional[str]):
+    # Only draft endpoints use this dependency; protected application routes do not.
+    return authenticate_session(authorization, protected=True, enrollment=True, onboarding=True)
+
+
+def onboarding_verified_user(authorization: Optional[str]):
+    return authenticate_session(authorization, protected=True, onboarding=True)
+
+
 def session_response(user, token):
     data = {"token": token, "user": public_user(user), "policy": None}
-    if policy_safety.ENABLED:
-        with db() as conn:
+    with db() as conn:
+        data["user"].update(read_identity(conn, user["id"]))
+        if policy_safety.ENABLED:
             data["policy"] = policy_safety.policy_status(conn, user["id"])
     return data
 
@@ -2342,6 +2362,7 @@ def initialize_database():
             )
         account_security.initialize(db)
         initialize_onboarding_database(db)
+        initialize_professional_identity(db)
         if policy_safety.ENABLED:
             policy_safety.current_policy(migration_conn)
         flush_file_cleanup()
@@ -2440,7 +2461,7 @@ class BodyLimitMiddleware:
 
 
 app = FastAPI(title="Noveagamheam REST API", version="1.7.0", lifespan=lifespan)
-install_onboarding_routes(app, db, current_user)
+install_onboarding_routes(app, db, onboarding_verified_user, onboarding_user)
 if policy_safety.ENABLED:
     policy_safety.install_policy_safety(app, db, authenticate_session)
 # ============================================================
@@ -7930,6 +7951,7 @@ def register(payload: RegisterRequest):
     created_at = datetime.now(timezone.utc).isoformat()
     try:
         with db() as conn:
+            identity = validate_identity(conn, payload)
             candidate = username
             n = 1
             while conn.execute(
@@ -7958,6 +7980,7 @@ def register(payload: RegisterRequest):
                 'INSERT INTO profiles(user_id,display_name,bio,location) VALUES(%s,%s,%s,%s)',
                 (user_id, display_name, "", ""),
             )
+            save_identity(conn, user_id, identity)
             row = conn.execute('SELECT * FROM users WHERE id=%s', (user_id,)).fetchone()
     except psycopg.IntegrityError:
         raise HTTPException(
@@ -8566,6 +8589,7 @@ def me(authorization: Optional[str] = Header(default=None)):
         profile = conn.execute(
             'SELECT display_name FROM profiles WHERE user_id=%s', (row["id"],)
         ).fetchone()
+        data.update(read_identity(conn, row["id"]))
     data["display_name"] = profile["display_name"] if profile else row["full_name"]
     if policy_safety.ENABLED:
         with db() as conn:

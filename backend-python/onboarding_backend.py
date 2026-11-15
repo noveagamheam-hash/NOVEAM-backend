@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS user_onboarding (
 ALTER TABLE user_onboarding ADD COLUMN IF NOT EXISTS wizard_step INTEGER
     CHECK (wizard_step BETWEEN 1 AND 6);
 ALTER TABLE user_onboarding ADD COLUMN IF NOT EXISTS preferences JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS large_text INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS reduced_motion INTEGER NOT NULL DEFAULT 0;
 """
 
 
@@ -173,7 +175,7 @@ def install_onboarding_routes(app, db, current_user, onboarding_user=None):
                 return response(current)
             if current['revision'] != payload.revision:
                 raise HTTPException(409, 'Progress changed in another tab. Reload to continue.')
-            if current['wizard_step'] is not None and current['wizard_step'] < 6:
+            if current['wizard_step'] is None or current['wizard_step'] < 6:
                 raise HTTPException(422, 'Review your onboarding steps before finishing.')
             name = current['display_name'].strip()
             if not name or current['step'] < 1:
