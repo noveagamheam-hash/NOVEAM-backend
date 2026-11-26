@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 import psycopg
 from psycopg.rows import dict_row
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend/backend-python'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend-python'))
 from onboarding_backend import initialize_onboarding_database, install_onboarding_routes
 
 dsn = os.environ['NOVEAM_TEST_POSTGRES_DSN']

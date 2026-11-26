@@ -92,7 +92,7 @@ def register(backend, **extra):
     main, client, policy = backend
     label = uuid4().hex[:16]
     payload = dict(display_name='Synthetic account', email=label+'@example.invalid',
-                   phone='900'+label, role='Patient', password='Synthetic-password-984!')
+                   phone='900'+str(int(label,16)).zfill(12)[-12:], role='Patient', password='Synthetic-password-984!')
     response = client.post('/api/auth/register', json={**payload, **extra})
     assert response.status_code == 201, response.text
     data = response.json()
@@ -140,7 +140,11 @@ def test_enrollment_rules_mfa_onboarding_and_protected_routes(backend):
         blocked = client.get('/api/onboarding/me', headers=enrollment)
         assert blocked.status_code == 428 and blocked.json()['detail']['code'] == 'RULES_ACCEPTANCE_REQUIRED'
     agree(backend, account, enrollment)
-    state = client.get('/api/onboarding/me', headers=enrollment).json()
+    loaded = client.get('/api/onboarding/me', headers=enrollment)
+    assert loaded.status_code == 200
+    assert loaded.headers['cache-control'] == 'no-store'
+    state = loaded.json()
+    assert state['mfa_verified'] is False
     for wizard in (2,3,4):
         state = progress(backend,enrollment,wizard,state)
     blocked = client.patch('/api/onboarding/me', headers=enrollment,
@@ -150,6 +154,7 @@ def test_enrollment_rules_mfa_onboarding_and_protected_routes(backend):
     verified = enable_mfa(backend,enrollment)
     assert client.get('/api/auth/2fa/status',headers=enrollment).status_code == 401
     resumed = client.get('/api/onboarding/me',headers=verified).json()
+    assert resumed['mfa_verified'] is True
     assert resumed['revision'] == state['revision'] and resumed['bio'] == 'Preserved biography'
     assert client.get('/api/profiles/me',headers=verified).status_code == 428
     assert client.post('/api/onboarding/complete',headers=verified,json={'revision':state['revision'],'skip':True}).status_code == 422
@@ -213,7 +218,7 @@ def test_invalid_professional_identity_is_rejected_atomically(backend,bad):
     label=uuid4().hex
     with main.db() as conn:
         before=conn.execute('SELECT count(*) n FROM users').fetchone()['n']
-    response=client.post('/api/auth/register',json=dict(display_name='Invalid',email=label+'@example.invalid',phone=label[:18],role='Patient',password='Synthetic-password',**bad))
+    response=client.post('/api/auth/register',json=dict(display_name='Invalid',email=label+'@example.invalid',phone='900'+str(int(label,16)).zfill(12)[-12:],role='Patient',password='Synthetic-password',**bad))
     assert response.status_code == 422,response.text
     with main.db() as conn:
         assert conn.execute('SELECT count(*) n FROM users').fetchone()['n'] == before
@@ -270,7 +275,7 @@ def test_inactive_catalog_and_unreviewed_legacy_draft_cannot_bypass_requirements
     with main.db() as conn:
         conn.execute('UPDATE professional_categories SET is_active=FALSE WHERE id=201')
     try:
-        response=client.post('/api/auth/register',json=dict(display_name='Inactive category',email=uuid4().hex+'@example.invalid',phone=uuid4().hex[:16],role='Patient',password='Synthetic-password',professional_category_id=201))
+        response=client.post('/api/auth/register',json=dict(display_name='Inactive category',email=uuid4().hex+'@example.invalid',phone='900'+str(uuid4().int)[-12:],role='Patient',password='Synthetic-password',professional_category_id=201))
         assert response.status_code == 422
     finally:
         with main.db() as conn:

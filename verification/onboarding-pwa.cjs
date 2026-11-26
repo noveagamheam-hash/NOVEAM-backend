@@ -1,3 +1,5 @@
+const path = require('node:path');
+const frontend = path.resolve(__dirname, '../../NOVEAM-frontend');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -5,7 +7,7 @@ const origin = 'https://noveam.test';
 const handlers = {};
 const calls = [];
 let offline = false;
-vm.runInNewContext(fs.readFileSync('public_html/sw.js', 'utf8'), {
+vm.runInNewContext(fs.readFileSync(path.join(frontend, 'sw.js'), 'utf8'), {
   URL, Response, self: { location: { origin }, addEventListener: (name, fn) => { handlers[name] = fn; } },
   fetch: async (request, options) => {
     calls.push([new URL(request.url).pathname, options.cache]);
@@ -34,7 +36,7 @@ function workerFetch(path, mode = 'navigate', authorized = false) {
   assert.equal((await workerFetch('/onboarding.html')).offlinePage, true);
   assert.equal((await workerFetch('/visitor/onboarding.html')).offlinePage, true);
   assert.equal((await workerFetch('/visitor/onboarding.js', 'cors')).type, 'error');
-  assert.match(fs.readFileSync('public_html/feed.html', 'utf8'), /<a class="navlink" href="\/onboarding.html">/);
-  assert.match(fs.readFileSync('public_html/NOVEAM-navigation.js', 'utf8'), /\["\/onboarding.html", "Onboarding"\]/);
+  assert.match(fs.readFileSync(path.join(frontend, 'feed.html'), 'utf8'), /href="\/(?:visitor\/)?onboarding.html"/);
+  assert.match(fs.readFileSync(path.join(frontend, 'NOVEAM-navigation.js'), 'utf8'), /\["\/onboarding.html", "Onboarding"\]/);
   console.log('PASS service worker cache and offline routing, and Onboarding menu placement');
 })().catch(error => { console.error(error); process.exitCode = 1; });

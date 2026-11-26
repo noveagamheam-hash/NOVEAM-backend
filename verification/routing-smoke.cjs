@@ -1,7 +1,9 @@
+const path = require('node:path');
+const frontend = path.resolve(__dirname, '../../NOVEAM-frontend');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync('public_html/js/page-router.js', 'utf8');
+const source = fs.readFileSync(path.join(frontend, 'js/page-router.js'), 'utf8');
 
 (async () => {
   for (const [policy, completed, expected] of [
@@ -14,12 +16,13 @@ const source = fs.readFileSync('public_html/js/page-router.js', 'utf8');
     const destinations = [];
     const window = {
       NOVEAM_PAGE_ROUTES: { login: 'login.html' },
+      NoveamSession: { token: () => 'test-token' },
       NoveamAPI: { json: async path => path.endsWith("/api/onboarding/me") ? { completed } : policy },
       noveamApiUrl: path => 'https://staging.example.test' + path,
     };
     vm.runInNewContext(source, {
       window,
-      URL,
+      URL, URLSearchParams,
       location: { origin: 'https://staging.example.test', replace: path => destinations.push(path) },
       localStorage: { getItem: () => 'test-token' },
       sessionStorage: { getItem: () => null },
