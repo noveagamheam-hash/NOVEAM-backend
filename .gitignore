@@ -30,8 +30,3 @@ backups/
 *.suo
 *.wsuo
 
-# Visual Studio local files
-.vs/
-*.vsidx
-*.suo
-*.wsuo
