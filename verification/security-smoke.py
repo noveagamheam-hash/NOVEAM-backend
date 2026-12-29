@@ -24,7 +24,7 @@ class HTTPException(Exception):
 stub = ModuleType('fastapi')
 stub.HTTPException = HTTPException
 sys.modules['fastapi'] = stub
-folder = Path('backend/backend-python')
+folder = Path(__file__).resolve().parents[1] / 'backend-python'
 spec = importlib.util.spec_from_file_location('account_security', folder/'account_security.py')
 security = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(security)
@@ -60,7 +60,9 @@ class Conn:
             self.sessions[params[0]] = {'mfa_verified': params[-1], 'expires_at': params[2]}
         if 'FROM sessions s JOIN' in query:
             row = self.sessions.get(params[0])
-            self.result = row if row and row['expires_at'] > params[1] else None
+            self.result = {**row, 'id': 1} if row and row['expires_at'] > params[1] else None
+        if 'SELECT completed_at FROM user_onboarding' in query:
+            self.result = {'completed_at': '2026-01-01'}
         if 'DELETE FROM mfa_recovery_codes' in query:
             if len(params) == 1:
                 self.codes = {item for item in self.codes if item[0] != params[0]}

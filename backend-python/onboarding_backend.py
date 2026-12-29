@@ -2,7 +2,7 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Response
 from pydantic import BaseModel, Field, StrictBool, field_validator
 from psycopg.types.json import Jsonb
 
@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS user_onboarding (
 ALTER TABLE user_onboarding ADD COLUMN IF NOT EXISTS wizard_step INTEGER
     CHECK (wizard_step BETWEEN 1 AND 6);
 ALTER TABLE user_onboarding ADD COLUMN IF NOT EXISTS preferences JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS large_text INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS reduced_motion INTEGER NOT NULL DEFAULT 0;
 """
 
 
@@ -127,10 +129,13 @@ def install_onboarding_routes(app, db, current_user, onboarding_user=None):
         return {**row, 'completed': row['completed_at'] is not None}
 
     @router.get('/me')
-    def get_onboarding(authorization: Optional[str] = Header(default=None)):
+    def get_onboarding(http_response: Response, authorization: Optional[str] = Header(default=None)):
+        http_response.headers['Cache-Control'] = 'no-store'
         user, _ = draft_user(authorization)
         with db() as conn:
             draft = response(state(conn, user))
+            # Enrollment sessions may resume drafts, but never skip verification.
+            draft['mfa_verified'] = bool(user.get('mfa_verified', False))
             if onboarding_user:
                 settings = conn.execute(
                     'SELECT language,large_text,reduced_motion,notifications FROM user_settings WHERE user_id=%s',
@@ -173,7 +178,7 @@ def install_onboarding_routes(app, db, current_user, onboarding_user=None):
                 return response(current)
             if current['revision'] != payload.revision:
                 raise HTTPException(409, 'Progress changed in another tab. Reload to continue.')
-            if current['wizard_step'] is not None and current['wizard_step'] < 6:
+            if current['wizard_step'] is None or current['wizard_step'] < 6:
                 raise HTTPException(422, 'Review your onboarding steps before finishing.')
             name = current['display_name'].strip()
             if not name or current['step'] < 1:

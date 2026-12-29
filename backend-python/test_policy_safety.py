@@ -64,7 +64,7 @@ def backend(monkeypatch, tmp_path):
 def account(client):
     suffix = uuid4().hex[:12]
     payload = {"username": "user" + suffix, "display_name": "Test User",
-               "email": suffix + "@example.test", "phone": str(int(suffix, 16)),
+               "email": suffix + "@example.test", "phone": str(int(suffix, 16)).zfill(15)[-15:],
                "password": "Synthetic-password-984!", "role": "Patient"}
     response = client.post("/api/auth/register", json=payload)
     assert response.status_code == 201, response.text

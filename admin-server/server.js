@@ -70,7 +70,9 @@ app.set('trust proxy', 1);
 app.use(cors({
   origin: [
     'https://noveam.in',
-    'https://www.noveam.in'
+    'https://www.noveam.in',
+    'http://localhost:5500',
+    'http://127.0.0.1:5500'
   ],
   methods: ['GET', 'POST', 'PATCH', 'OPTIONS'],
   allowedHeaders: [
@@ -205,7 +207,7 @@ app.post(
 
         verified =
           verificationResult.success === true &&
-          verificationResult.hostname === 'noveam.in';
+          ['noveam.in', 'www.noveam.in'].includes(verificationResult.hostname);
 
       } finally {
         clearTimeout(timeout);
@@ -418,6 +420,7 @@ app.post('/api/insights/event', async (req, res, next) => {
 
     if (
       !['pageview', 'heartbeat', 'feature'].includes(b.type) ||
+      typeof b.session !== 'string' ||
       !/^[-\w]{8,80}$/.test(b.session || '')
     ) {
       return res.status(400).json({
@@ -1098,6 +1101,13 @@ app.get(
 // ===================================================
 
 app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Invalid JSON request body.' });
+  }
+  if (err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Request body is too large.' });
+  }
   console.error('NOVEAM Admin API error:', {
     method: req.method,
     path: req.path,

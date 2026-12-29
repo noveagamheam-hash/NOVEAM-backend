@@ -4,7 +4,7 @@ const path = require('node:path');
 const { performance } = require('node:perf_hooks');
 const { chromium } = require(process.env.NOVEAM_PLAYWRIGHT || 'playwright');
 
-const root = path.resolve('public_html');
+const root = path.resolve(__dirname, '../../NOVEAM-frontend');
 const origin = 'http://127.0.0.1:8000';
 const types = { '.js': 'application/javascript', '.css': 'text/css', '.png': 'image/png', '.json': 'application/json' };
 
@@ -147,6 +147,8 @@ const types = { '.js': 'application/javascript', '.css': 'text/css', '.png': 'im
     await code.fill('123456');
     await page.getByRole('button', { name: 'Verify and activate' }).click();
     await page.getByText('TEST-RECOVERY', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Continue to NOVEAM' }).isDisabled(), true);
+    await page.getByLabel('I have saved my recovery codes in a safe place.').check();
     await page.getByRole('button', { name: 'Continue to NOVEAM' }).click();
     await heading('Notifications');
     await page.locator('#notifications').uncheck();

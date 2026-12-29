@@ -21,6 +21,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import secrets
 import smtplib
 import ssl
@@ -29,12 +30,14 @@ from psycopg.rows import dict_row
 import policy_safety
 import account_security
 from onboarding_backend import initialize_onboarding_database, install_onboarding_routes
+from professional_identity import initialize_professional_identity, validate_identity, save_identity, read_identity
 from push_backend import initialize_push_database, install_push_routes, enqueue_push, push_worker
 from psycopg import sql as pg_sql
 import time
 import threading
 import uuid
 from fastapi import (
+    BackgroundTasks,
     FastAPI,
     HTTPException,
     Header,
@@ -713,6 +716,9 @@ class ExploreInterests(NoveamModel):
 
 
 class RegisterRequest(NoveamModel):
+    professional_category_id: int | None = Field(default=None, gt=0, strict=True)
+    professional_subcategory_id: int | None = Field(default=None, gt=0, strict=True)
+    cinema_industry_id: int | None = Field(default=None, gt=0, strict=True)
     username: str = Field(default="", max_length=40)
     full_name: str = Field(default="", max_length=100)
     display_name: str = Field(default="", max_length=100)
@@ -1150,7 +1156,7 @@ def create_session(user_id: int, *, verified=False, remember=False) -> str:
 
 
 @logged_operation
-def authenticate_session(authorization: Optional[str], *, protected=False, enrollment=False):
+def authenticate_session(authorization: Optional[str], *, protected=False, enrollment=False, onboarding=False):
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Authentication required")
     token = account_security.digest(authorization[7:].strip())
@@ -1166,6 +1172,12 @@ def authenticate_session(authorization: Optional[str], *, protected=False, enrol
             raise HTTPException(403, "MFA enrollment required")
         if protected and policy_safety.ENABLED:
             policy_safety.check_access(conn, row["id"])
+        if protected and not onboarding:
+            progress = conn.execute(
+                "SELECT completed_at FROM user_onboarding WHERE user_id=%s", (row["id"],)
+            ).fetchone()
+            if not progress or progress["completed_at"] is None:
+                raise HTTPException(428, {"code": "ONBOARDING_REQUIRED", "next": "/visitor/onboarding.html"})
     return row, token
 
 
@@ -1173,10 +1185,20 @@ def current_user(authorization: Optional[str]):
     return authenticate_session(authorization, protected=True)
 
 
+def onboarding_user(authorization: Optional[str]):
+    # Only draft endpoints use this dependency; protected application routes do not.
+    return authenticate_session(authorization, protected=True, enrollment=True, onboarding=True)
+
+
+def onboarding_verified_user(authorization: Optional[str]):
+    return authenticate_session(authorization, protected=True, onboarding=True)
+
+
 def session_response(user, token):
     data = {"token": token, "user": public_user(user), "policy": None}
-    if policy_safety.ENABLED:
-        with db() as conn:
+    with db() as conn:
+        data["user"].update(read_identity(conn, user["id"]))
+        if policy_safety.ENABLED:
             data["policy"] = policy_safety.policy_status(conn, user["id"])
     return data
 
@@ -2342,6 +2364,7 @@ def initialize_database():
             )
         account_security.initialize(db)
         initialize_onboarding_database(db)
+        initialize_professional_identity(db)
         if policy_safety.ENABLED:
             policy_safety.current_policy(migration_conn)
         flush_file_cleanup()
@@ -2440,7 +2463,7 @@ class BodyLimitMiddleware:
 
 
 app = FastAPI(title="Noveagamheam REST API", version="1.7.0", lifespan=lifespan)
-install_onboarding_routes(app, db, current_user)
+install_onboarding_routes(app, db, onboarding_verified_user, onboarding_user)
 if policy_safety.ENABLED:
     policy_safety.install_policy_safety(app, db, authenticate_session)
 # ============================================================
@@ -2530,6 +2553,8 @@ app.add_middleware(
         "https://www.noveam.in",
         "http://localhost:8000",
         "http://127.0.0.1:8000",
+        "http://localhost:5500",
+        "http://127.0.0.1:5500",
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -3780,6 +3805,7 @@ def get_private_messages(
 def send_private_message(
     user_id: int,
     payload: PrivateMessageCreate,
+    background_tasks: BackgroundTasks,
     authorization: Optional[str] = Header(default=None),
 ):
     viewer, _ = current_user(authorization)
@@ -3812,7 +3838,13 @@ def send_private_message(
             cur_id,
         )
         audit(viewer["id"], "message.send", f"user:{user_id}")
-        return dict(row)
+        message = dict(row)
+    # Exiting db() commits first. Never notify recipients about rolled-back data.
+    background_tasks.add_task(
+        realtime_hub.send, user_id,
+        {"type": "message", "user_id": viewer["id"], "message_id": cur_id},
+    )
+    return message
 
 
 @app.delete("/api/messages/message/{message_id}", status_code=204)
@@ -7905,6 +7937,15 @@ def records_clinical(authorization: Optional[str] = Header(default=None)):
     }
 
 
+def normalize_auth_phone(value: str) -> str:
+    """Accept common phone formatting without interpreting usernames as phones."""
+    value = value.strip()
+    if not re.fullmatch(r"\+?[0-9\s().-]+", value):
+        return ""
+    normalized = re.sub(r"[^0-9+]", "", value)
+    return normalized if 7 <= len(normalized.lstrip("+")) <= 15 else ""
+
+
 @app.post("/api/auth/register", status_code=status.HTTP_201_CREATED)
 @logged_operation(level=logging.INFO)
 def register(payload: RegisterRequest):
@@ -7916,8 +7957,11 @@ def register(payload: RegisterRequest):
             status_code=400,
             detail="Display name, email ID and phone number are required",
         )
-    if "@" not in email:
+    if not re.fullmatch(r"[^\s@]+@[^\s@]+", email):
         raise HTTPException(status_code=400, detail="Enter a valid email ID")
+    phone = normalize_auth_phone(phone)
+    if not phone:
+        raise HTTPException(status_code=400, detail="Enter a valid phone number (7 to 15 digits)")
     base = (payload.username.strip().lower() or email.split("@", 1)[0]).replace(" ", "")
     username = (
         "".join((ch for ch in base if ch.isalnum() or ch in "._-"))[:40] or "user"
@@ -7930,41 +7974,45 @@ def register(payload: RegisterRequest):
     created_at = datetime.now(timezone.utc).isoformat()
     try:
         with db() as conn:
-            candidate = username
-            n = 1
-            while conn.execute(
-                'SELECT 1 FROM users WHERE username=%s', (candidate,)
+            identity = validate_identity(conn, payload)
+            # Serialize registrations for equivalent formatted phone numbers,
+            # including older rows that retain spaces or parentheses.
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("register-phone:" + phone,))
+            if conn.execute(
+                "SELECT 1 FROM users WHERE lower(email)=%s OR regexp_replace(phone, '[^0-9+]', '', 'g')=%s",
+                (email, phone),
             ).fetchone():
+                raise HTTPException(409, "Email ID or phone number is already registered")
+            base_username = username
+            n = 1
+            while True:
+                cur = conn.execute(
+                    """
+                    INSERT INTO users(username,full_name,role,password_hash,created_at,email,phone)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s)
+                    ON CONFLICT (username) DO NOTHING RETURNING id""",
+                    (username, display_name, payload.role, password_hash, created_at, email, phone),
+                )
+                inserted = cur.fetchone()
+                if inserted:
+                    break
                 n += 1
-                candidate = username[:35] + str(n)
-            username = candidate
-            cur = conn.execute(
-                """
-                INSERT INTO users(username,full_name,role,password_hash,created_at,email,phone)
-                VALUES(%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
-                (
-                    username,
-                    display_name,
-                    payload.role,
-                    password_hash,
-                    created_at,
-                    email,
-                    phone,
-                ),
-            )
-            cur_id = cur.fetchone()["id"]
+                username = base_username[:35] + str(n)
+            cur_id = inserted["id"]
             user_id = cur_id
             conn.execute(
                 'INSERT INTO profiles(user_id,display_name,bio,location) VALUES(%s,%s,%s,%s)',
                 (user_id, display_name, "", ""),
             )
+            save_identity(conn, user_id, identity)
             row = conn.execute('SELECT * FROM users WHERE id=%s', (user_id,)).fetchone()
+            token = create_session(user_id)
+            response = {**session_response(row, token), "requires_mfa_setup": True}
     except psycopg.IntegrityError:
         raise HTTPException(
             status_code=409, detail="Email ID or phone number is already registered"
         )
-    token = create_session(user_id)
-    return {**session_response(row, token), "requires_mfa_setup": True}
+    return response
 
 
 def _send_password_reset_email(recipient: str, reset_url: str):
@@ -8105,9 +8153,7 @@ def login(payload: LoginRequest, request: Request):
             status_code=400, detail="Enter your email ID, phone number, or username"
         )
     normalized = raw_identifier.lower()
-    normalized_phone = "".join(
-        (ch for ch in raw_identifier if ch.isdigit() or ch == "+")
-    )
+    normalized_phone = normalize_auth_phone(raw_identifier)
     with db() as conn:
         row = conn.execute(
             """
@@ -8115,11 +8161,11 @@ def login(payload: LoginRequest, request: Request):
             FROM users
             WHERE lower(username)=%s
             OR lower(email)=%s
-            OR phone=%s
-            OR REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '(', '')=%s
+            OR (%s<>'' AND regexp_replace(phone, '[^0-9+]', '', 'g')=%s)
+            ORDER BY CASE WHEN lower(username)=%s THEN 0 WHEN lower(email)=%s THEN 1 ELSE 2 END, id
             LIMIT 1
             """,
-            (normalized, normalized, raw_identifier, normalized_phone),
+            (normalized, normalized, normalized_phone, normalized_phone, normalized, normalized),
         ).fetchone()
     if not row or not verify_password(payload.password, row["password_hash"]):
         raise HTTPException(
@@ -8193,7 +8239,8 @@ def two_factor_login(payload: TwoFactorLoginRequest):
         ).fetchone()
         token = create_session(row["user_id"], verified=True, remember=row["remember"])
         audit(row["user_id"], "two_factor_login", "account:security")
-    return session_response(user, token)
+        response = session_response(user, token)
+    return response
 
 
 def matching_totp_counter(secret, code):
@@ -8566,6 +8613,7 @@ def me(authorization: Optional[str] = Header(default=None)):
         profile = conn.execute(
             'SELECT display_name FROM profiles WHERE user_id=%s', (row["id"],)
         ).fetchone()
+        data.update(read_identity(conn, row["id"]))
     data["display_name"] = profile["display_name"] if profile else row["full_name"]
     if policy_safety.ENABLED:
         with db() as conn:
@@ -8583,14 +8631,16 @@ def update_account_contact(
         raise HTTPException(status_code=400, detail="Current password is incorrect")
     email = payload.email.strip().lower()
     phone = payload.phone.strip()
-    if not email or "@" not in email or email.startswith("@") or email.endswith("@"):
+    if not re.fullmatch(r"[^\s@]+@[^\s@]+", email):
         raise HTTPException(status_code=400, detail="Enter a valid email address")
     if not phone:
         raise HTTPException(status_code=400, detail="Enter a phone number")
-    normalized_phone = "".join((ch for ch in phone if ch.isdigit() or ch == "+"))
-    if len("".join((ch for ch in normalized_phone if ch.isdigit()))) < 7:
+    normalized_phone = normalize_auth_phone(phone)
+    if not normalized_phone:
         raise HTTPException(status_code=400, detail="Enter a valid phone number")
+    phone = normalized_phone
     with db() as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("register-phone:" + phone,))
         duplicate_email = conn.execute(
             'SELECT id FROM users WHERE lower(email)=%s AND id<>%s', (email, user["id"])
         ).fetchone()
@@ -8599,7 +8649,7 @@ def update_account_contact(
                 status_code=409, detail="That email address is already registered"
             )
         duplicate_phone = conn.execute(
-            "SELECT id FROM users WHERE REPLACE(REPLACE(REPLACE(phone,' ',''),'-',''),'(','')=%s AND id<>%s",
+            "SELECT id FROM users WHERE regexp_replace(phone, '[^0-9+]', '', 'g')=%s AND id<>%s",
             (normalized_phone, user["id"]),
         ).fetchone()
         if duplicate_phone:
