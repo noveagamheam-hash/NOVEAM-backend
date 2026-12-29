@@ -23,3 +23,15 @@ backups/
 
 # Logs
 *.log
+
+# Visual Studio local files
+.vs/
+*.vsidx
+*.suo
+*.wsuo
+
+# Visual Studio local files
+.vs/
+*.vsidx
+*.suo
+*.wsuo
