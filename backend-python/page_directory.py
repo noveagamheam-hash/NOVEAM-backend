@@ -9,7 +9,7 @@ PAGE_GROUPS = {
 }
 
 
-def directory_query(viewer_id, mine=False, page_type=None, q="", limit=300, offset=0, page_group=None):
+def directory_query(viewer_id, mine=False, page_type=None, q="", limit=300, offset=0, page_group=None, managed=False):
     if not 1 <= limit <= 300 or not 0 <= offset <= 100000:
         raise ValueError("Invalid directory pagination")
     sql = "SELECT * FROM organization_pages WHERE 1=1"
@@ -17,6 +17,9 @@ def directory_query(viewer_id, mine=False, page_type=None, q="", limit=300, offs
     if mine:
         sql += " AND owner_user_id=%s"
         args.append(viewer_id)
+    if managed:
+        sql += " AND (owner_user_id=%s OR EXISTS (SELECT 1 FROM organization_page_members m WHERE m.page_id=organization_pages.id AND m.user_id=%s AND m.role IN ('Admin','Editor')))"
+        args.extend([viewer_id, viewer_id])
     if page_type and page_type != "All":
         sql += " AND page_type=%s"
         args.append(page_type)

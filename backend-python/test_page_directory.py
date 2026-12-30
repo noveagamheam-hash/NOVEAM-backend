@@ -82,14 +82,14 @@ def test_route_body_without_runtime():
     scope = dict(current_user=lambda auth: ({"id": 7}, None), db=db,
                  serialize_org_page=lambda row, viewer: {**row, "viewer": viewer})
     exec(compile(ast.Module(body=[route], type_ignores=[]), "directory_route", "exec"), scope)
-    result = scope[route.name](page_type=None, mine=True, page_group="Company",
+    result = scope[route.name](page_type=None, mine=True, managed=False, page_group="Company",
                                q="design", limit=24, offset=48, authorization="synthetic")
     assert len(result["pages"]) == 24 and result["has_more"] is True
     assert result["next_offset"] == 72
     assert all(p["viewer"] == 7 for p in result["pages"])
     assert calls[0][1][0] == 7 and calls[0][1][-2:] == [25, 48]
     rows.clear()
-    result = scope[route.name](page_type=None, mine=False, page_group=None,
+    result = scope[route.name](page_type=None, mine=False, managed=False, page_group=None,
                                q="", limit=24, offset=0, authorization="synthetic")
     assert result == {"pages": [], "has_more": False, "next_offset": None}
 

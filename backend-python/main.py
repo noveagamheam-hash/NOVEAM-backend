@@ -5798,6 +5798,7 @@ def activity_summary(authorization: Optional[str] = Header(default=None)):
 def list_organization_pages(
     page_type: Optional[str] = None,
     mine: bool = False,
+    managed: bool = False,
     page_group: Optional[Literal["All", "Company", "Clinic", "Institute", "Studio", "Gym", "Other"]] = None,
     q: str = Query(default="", max_length=200),
     limit: int = Query(default=300, ge=1, le=300),
@@ -5806,7 +5807,7 @@ def list_organization_pages(
 ):
     viewer, _ = current_user(authorization)
     from page_directory import directory_query
-    sql, args = directory_query(viewer["id"], mine, page_type, q, limit, offset, page_group)
+    sql, args = directory_query(viewer["id"], mine, page_type, q, limit, offset, page_group, managed)
     with db() as conn:
         rows = conn.execute(sql, args).fetchall()
     has_more = len(rows) > limit
@@ -6265,19 +6266,29 @@ def upload_page_post_media(
 
 @app.get("/api/page-posts")
 @logged_operation
-def page_feed(authorization: Optional[str] = Header(default=None)):
+def page_feed(
+    authorization: Optional[str] = Header(default=None),
+    limit: int = Query(default=200, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=100000),
+):
     viewer, _ = current_user(authorization)
     with db() as conn:
         rows = conn.execute(
-            "SELECT * FROM page_posts ORDER BY id DESC LIMIT 200"
+            "SELECT * FROM page_posts ORDER BY id DESC LIMIT %s OFFSET %s",
+            (limit + 1, offset),
         ).fetchall()
-    posts = [serialize_page_post(r, viewer["id"]) for r in rows]
-    return {"posts": posts}
+    posts = [serialize_page_post(r, viewer["id"]) for r in rows[:limit]]
+    return {"posts": posts, "has_more": len(rows) > limit,
+            "next_offset": offset + len(posts) if len(rows) > limit else None}
 
 
 @app.get("/api/pages/{page_id}/posts")
 @logged_operation
-def list_page_posts(page_id: int, authorization: Optional[str] = Header(default=None)):
+def list_page_posts(
+    page_id: int, authorization: Optional[str] = Header(default=None),
+    limit: int = Query(default=200, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=100000),
+):
     viewer, _ = current_user(authorization)
     with db() as conn:
         if not conn.execute(
@@ -6285,12 +6296,14 @@ def list_page_posts(page_id: int, authorization: Optional[str] = Header(default=
         ).fetchone():
             raise HTTPException(404, "Page not found")
         rows = conn.execute(
-            'SELECT * FROM page_posts WHERE page_id=%s ORDER BY id DESC LIMIT 200',
-            (page_id,),
+            'SELECT * FROM page_posts WHERE page_id=%s ORDER BY id DESC LIMIT %s OFFSET %s',
+            (page_id, limit + 1, offset),
         ).fetchall()
         _, role, can_post = _page_post_permission(conn, page_id, viewer["id"])
-    posts = [serialize_page_post(r, viewer["id"]) for r in rows]
-    return {"posts": posts, "viewer_role": role, "can_post": can_post}
+    posts = [serialize_page_post(r, viewer["id"]) for r in rows[:limit]]
+    return {"posts": posts, "viewer_role": role, "can_post": can_post,
+            "has_more": len(rows) > limit,
+            "next_offset": offset + len(posts) if len(rows) > limit else None}
 
 
 @app.post("/api/pages/{page_id}/posts", status_code=201)
