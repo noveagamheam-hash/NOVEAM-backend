@@ -115,6 +115,13 @@ def still_allowed(conn, row):
             AND peer_user_id=%s AND (muted=1 OR blocked=1)''', (row['user_id'], row['actor_user_id'])).fetchone()
         if muted:
             return False
+    if row['type'] == 'INCOMING_CALL':
+        call = conn.execute('''SELECT call_type FROM communication_direct_calls
+            WHERE meeting_id=%s AND callee_user_id=%s AND status='ringing' ''',
+            (row.get('target_id'), row['user_id'])).fetchone()
+        if not call:
+            return False
+        row['call_type'] = call['call_type']
     return activity_visible(conn, row)
 
 
@@ -137,10 +144,15 @@ def notification_payload(row):
     if row.get('notification_id') is None:
         body = 'Push notifications are working on this device.'
     is_call = kind == 'INCOMING_CALL'
-    url = '/communication.html' if is_call else '/messages.html' if kind in ('NEW_MESSAGE', 'CHANNEL_MESSAGE', 'MEETING_MESSAGE') else '/notifications.html'
+    url = '/incoming-call.html' if is_call else '/messages.html' if kind in ('NEW_MESSAGE', 'CHANNEL_MESSAGE', 'MEETING_MESSAGE') else '/notifications.html'
+    if is_call:
+        body = 'You have an incoming NOVEAM video call.' if row.get('call_type') == 'video' else body
+        url += '?meeting_id=' + str(int(row['target_id']))
+    elif kind == 'NEW_MESSAGE' and row.get('actor_user_id'):
+        url += '?user_id=' + str(int(row['actor_user_id']))
     return {'title': 'NOVEAM', 'body': body, 'url': url, 'user_id': str(row['user_id']),
-            'type': kind or 'TEST', 'notification_id': row.get('notification_id'),
-            'tag': 'noveam-' + str(row.get('notification_id') or ('test-' + str(row['id']))),
+            'type': kind or 'TEST', 'call_type': row.get('call_type'), 'notification_id': row.get('notification_id'),
+            'tag': 'noveam-call-' + str(row['target_id']) if is_call else 'noveam-' + str(row.get('notification_id') or ('test-' + str(row['id']))),
             'require_interaction': is_call, 'vibrate': [300, 150, 300, 150, 600] if is_call else [120]}
 
 
@@ -167,7 +179,8 @@ def deliver_one(db):
             with PushSession() as session:
                 webpush(subscription_info={'endpoint': row['endpoint'], 'keys': {'p256dh': row['p256dh'], 'auth': row['auth']}},
                         data=json.dumps(notification_payload(row)), vapid_private_key=private,
-                        vapid_claims={'sub': subject}, ttl=30 if row['type'] == 'INCOMING_CALL' else 3600,
+                        vapid_claims={'sub': subject}, headers={'Urgency': 'high' if row['type'] == 'INCOMING_CALL' else 'normal'},
+                        ttl=30 if row['type'] == 'INCOMING_CALL' else 3600,
                         timeout=8, requests_session=session)
             conn.execute('UPDATE push_deliveries SET finished_at=now() WHERE id=%s', (row['id'],))
         except WebPushException as error:
