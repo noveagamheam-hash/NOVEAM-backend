@@ -4,7 +4,6 @@ import base64
 import hashlib
 import json
 import logging
-import os
 from urllib.parse import urlsplit
 
 from fastapi import Header, HTTPException
@@ -13,6 +12,7 @@ from starlette.concurrency import run_in_threadpool
 from pywebpush import webpush, WebPushException
 import requests
 from notification_events import activity_visible
+from push_config import config, configured, configuration_status
 
 log = logging.getLogger('noveam.push')
 
@@ -23,17 +23,6 @@ class PushSession(requests.Session):
             raise ValueError('Unsupported push endpoint')
         kwargs['allow_redirects'] = False
         return super().post(url, **kwargs)
-
-
-def config():
-    return (os.getenv('VAPID_PUBLIC_KEY', '').strip(),
-            os.getenv('VAPID_PRIVATE_KEY', '').strip(),
-            os.getenv('VAPID_SUBJECT', '').strip())
-
-
-def configured():
-    public, private, subject = config()
-    return bool(public and private and subject.startswith(('mailto:', 'https://')))
 
 
 def endpoint_allowed(endpoint):
@@ -206,6 +195,9 @@ def retry_delivery(conn, row):
 
 
 async def push_worker(db):
+    status = configuration_status()
+    if status != 'ready':
+        log.warning('push_configuration_unavailable reason=%s', status)
     cleanup_ticks = 0
     while True:
         try:
@@ -245,7 +237,8 @@ def install_push_routes(app, db, current_user):
                 FROM push_deliveries WHERE user_id=%s''', (user['id'],)).fetchone()
             events = conn.execute('SELECT type,count(*) AS count FROM notifications WHERE user_id=%s GROUP BY type ORDER BY type', (user['id'],)).fetchall()
             setting = conn.execute('SELECT notifications FROM user_settings WHERE user_id=%s', (user['id'],)).fetchone()
-        return {'configured': configured(), 'notifications_enabled': bool(setting['notifications']) if setting else True,
+        return {'configured': configured(), 'configuration_status': configuration_status(),
+                'notifications_enabled': bool(setting['notifications']) if setting else True,
                 'registered_devices': devices, 'queue': dict(jobs), 'event_counts': [dict(row) for row in events]}
 
     @app.post('/api/push/subscriptions')
