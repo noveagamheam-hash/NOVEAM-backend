@@ -54,7 +54,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 from starlette.concurrency import run_in_threadpool
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 try:
     from livekit import api as livekit_api
@@ -171,6 +171,7 @@ def _env_positive_int(name, default):
 
 BASE_DIR = Path(__file__).resolve().parent
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+DATABASE_CONNECT_TIMEOUT = _env_positive_int("NOVEAM_DB_CONNECT_TIMEOUT", 10)
 FRONTEND_DIR = Path(
     os.environ.get(
         "NOVEAM_FRONTEND_DIR",
@@ -291,6 +292,8 @@ _rate_buckets = OrderedDict()
 _auth_attempts = OrderedDict()
 _auth_attempt_lock = threading.RLock()
 firestore_db = None
+firebase_initialized = False
+startup_complete = False
 
 # 1. Roles and file policies
 ROLES = [
@@ -929,9 +932,14 @@ def check_livekit_settings():
     }
     if not all(configured.values()):
         return False
-    if not LIVEKIT_URL.startswith(("wss://", "ws://")):
+    try:
+        url = urlsplit(LIVEKIT_URL)
+        valid = (url.scheme in {"wss", "ws"} and bool(url.hostname)
+                 and not url.username and not url.password and not url.fragment)
+        url.port  # Validate an explicitly supplied port.
+    except ValueError:
         return False
-    return True
+    return bool(valid)
 
 
 @logged_operation
@@ -958,6 +966,10 @@ def check_noveam_network_configuration():
     check_security_settings()
     configured = bool(check_livekit_settings() and livekit_api)
     safe_log(logging.INFO, "livekit", "configured" if configured else "unavailable")
+    if livekit_api is None:
+        safe_log(logging.WARNING, "livekit", "sdk_not_installed")
+    elif not check_livekit_settings():
+        safe_log(logging.WARNING, "livekit", "missing_or_invalid_configuration")
     return configured
 
 
@@ -990,7 +1002,7 @@ def db():
         conn = psycopg.connect(
             DATABASE_URL,
             row_factory=dict_row,
-            connect_timeout=15,
+            connect_timeout=DATABASE_CONNECT_TIMEOUT,
             application_name="noveam-backend",
             # Compatible with Neon's pooled connection endpoint.
             prepare_threshold=None,
@@ -2227,38 +2239,26 @@ def _validate_upload(data, content_type):
 
 @logged_operation
 def initialize_firebase():
-    global firestore_db
-    project = os.environ.get("FIREBASE_PROJECT_ID", "").strip()
-    email = os.environ.get("FIREBASE_CLIENT_EMAIL", "").strip()
-    private_key = (
-        os.environ.get("FIREBASE_PRIVATE_KEY", "").replace("\\n", "\n").strip()
-    )
-    if not (project and email and private_key):
-        safe_log(logging.INFO, "firebase", "not_configured")
-        return
-    try:
-        import firebase_admin
-        from firebase_admin import credentials, firestore
+    global firestore_db, firebase_initialized
+    from firebase_config import initialize_firebase as initialize_admin, FirebaseConfigurationError
 
-        try:
-            firebase_admin.get_app()
-        except ValueError:
-            firebase_admin.initialize_app(
-                credentials.Certificate(
-                    {
-                        "type": "service_account",
-                        "project_id": project,
-                        "client_email": email,
-                        "private_key": private_key,
-                        "token_uri": "https://oauth2.googleapis.com/token",
-                    }
-                )
-            )
-        firestore_db = firestore.client()
+    firestore_db = None
+    firebase_initialized = False
+    try:
+        firebase_app = initialize_admin()
+        if firebase_app is None:
+            safe_log(logging.INFO, "firebase", "not_configured")
+            return
+        from firebase_admin import firestore
+        firestore_db = firestore.client(app=firebase_app)
+        firebase_initialized = True
         safe_log(logging.INFO, "firebase", "initialized")
+    except FirebaseConfigurationError as exc:
+        safe_log(logging.WARNING, "firebase", str(exc))
+    except ImportError:
+        safe_log(logging.WARNING, "firebase", "sdk_dependency_unavailable")
     except Exception:
-        firestore_db = None
-        safe_log(logging.WARNING, "firebase", "initialization_failed")
+        safe_log(logging.WARNING, "firebase", "admin_or_firestore_initialization_failed")
 
 
 @logged_operation
@@ -2372,6 +2372,9 @@ def initialize_database():
 
 @asynccontextmanager
 async def lifespan(app):
+    global startup_complete, _readiness_checked_at
+    startup_complete = False
+    _readiness_checked_at = 0.0
     requested = os.environ.get("NOVEAM_LOG_LEVEL", "INFO").upper()
     level = getattr(logging, requested, logging.INFO)
     if not isinstance(level, int):
@@ -2384,11 +2387,13 @@ async def lifespan(app):
     await run_in_threadpool(initialize_push_database, db)
     await run_in_threadpool(initialize_firebase)
     check_noveam_network_configuration()
-    safe_log(logging.INFO, "application", "ready")
+    startup_complete = True
+    safe_log(logging.INFO, "application", "startup_complete")
     push_task = asyncio.create_task(push_worker(db))
     try:
         yield
     finally:
+        startup_complete = False
         push_task.cancel()
         try:
             await push_task
@@ -4661,9 +4666,7 @@ def communication_meeting_get_signals(
 @logged_operation
 def communication_livekit_status(authorization: Optional[str] = Header(default=None)):
     current_user(authorization)
-    configured = bool(
-        LIVEKIT_URL and LIVEKIT_API_KEY and LIVEKIT_API_SECRET and livekit_api
-    )
+    configured = bool(check_livekit_settings() and livekit_api)
     return {
         "configured": configured,
         "server_url": LIVEKIT_URL if configured else "",
@@ -4682,7 +4685,7 @@ def communication_livekit_token(
         raise HTTPException(
             503, "LiveKit Python SDK is not installed. Install livekit-api."
         )
-    if not (LIVEKIT_URL and LIVEKIT_API_KEY and LIVEKIT_API_SECRET):
+    if not check_livekit_settings():
         raise HTTPException(503, "LiveKit environment variables are not configured")
     with db() as conn:
         m, p = _meeting_access(conn, payload.meeting_id, u["id"])
@@ -7805,6 +7808,10 @@ async def noveam_production_guard(request: Request, call_next):
         )
         return response
 
+    # Internal platform probes may arrive over HTTP. These two read-only routes
+    # contain no account/dependency details and do not consume a user's rate limit.
+    if request.method in {"GET", "HEAD"} and request.url.path in {"/health", "/ready"}:
+        return complete(await call_next(request))
     if NOVEAM_REQUIRE_HTTPS:
         forwarded = request.headers.get("x-forwarded-proto", "").lower()
         secure = request.url.scheme == "https" or (
@@ -7845,21 +7852,73 @@ async def noveam_production_guard(request: Request, call_next):
         raise
 
 
+@app.api_route("/health", methods=["GET", "HEAD"])
+def application_liveness():
+    """Process liveness: never contacts PostgreSQL or external providers."""
+    return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
+
+
+_readiness_lock = threading.Lock()
+_readiness_checked_at = 0.0
+_readiness_database_ok = False
+
+
+def database_ready():
+    """Read-only, short probe, cached for five seconds to limit connection churn."""
+    global _readiness_checked_at, _readiness_database_ok
+    with _readiness_lock:
+        if time.monotonic() - _readiness_checked_at < 5:
+            return _readiness_database_ok
+        try:
+            if not DATABASE_URL:
+                raise ValueError("Database not configured")
+            with psycopg.connect(
+                DATABASE_URL, connect_timeout=2, prepare_threshold=None,
+                application_name="noveam-readiness",
+            ) as conn:
+                conn.execute("SET LOCAL statement_timeout = '1500ms'")
+                conn.execute("SELECT 1 FROM users LIMIT 0")
+            _readiness_database_ok = True
+        except Exception:
+            _readiness_database_ok = False
+            safe_log(logging.WARNING, "readiness", "database_unavailable")
+        _readiness_checked_at = time.monotonic()
+        return _readiness_database_ok
+
+
+@app.api_route("/ready", methods=["GET", "HEAD"])
+def application_readiness():
+    """Startup/schema completion and mandatory local dependencies; no provider calls."""
+    ready = startup_complete
+    if ready:
+        try:
+            account_security.cipher()
+        except HTTPException:
+            ready = False
+    if _env_bool("NOVEAM_FIREBASE_REQUIRED") and not firebase_initialized:
+        ready = False
+    if ready:
+        ready = database_ready()
+    return JSONResponse(
+        {"status": "ready" if ready else "unavailable"},
+        status_code=200 if ready else 503,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.get("/api/system/health")
 @logged_operation
 def system_health():
     try:
         with db() as conn:
             conn.execute("SELECT 1 FROM users LIMIT 1").fetchone()
-    except psycopg.Error:
+    except (psycopg.Error, RuntimeError):
         raise HTTPException(503, "Database unavailable")
     return {
         "status": "ok",
         "environment": NOVEAM_ENV,
         "database": 'postgresql',
-        "livekit_configured": bool(
-            LIVEKIT_URL and LIVEKIT_API_KEY and LIVEKIT_API_SECRET and livekit_api
-        ),
+        "livekit_configured": bool(check_livekit_settings() and livekit_api),
         "https_required": NOVEAM_REQUIRE_HTTPS,
         "realtime": "in_process_websocket",
     }
@@ -9104,11 +9163,15 @@ def authorized_patient_records(
 
 # 6. Frontend fallback (after API routes)
 
-if FRONTEND_DIR.is_dir():
+# Auto retains local static hosting; Render should explicitly set this to 0.
+if _env_bool("NOVEAM_SERVE_FRONTEND", "1") and FRONTEND_DIR.is_dir():
     app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")
 else:
 
-    @app.get("/")
+    @app.api_route("/", methods=["GET", "HEAD"])
     @logged_operation
-    def frontend_missing():
-        raise HTTPException(503, "Frontend unavailable; configure NOVEAM_FRONTEND_DIR")
+    def api_root():
+        return JSONResponse(
+            {"service": "Noveagamheam REST API", "status": "ok"},
+            headers={"Cache-Control": "no-store"},
+        )

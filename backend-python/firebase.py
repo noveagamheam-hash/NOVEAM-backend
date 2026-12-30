@@ -1,8 +1,7 @@
-import firebase_admin
-from firebase_admin import credentials
+"""Compatibility entry point with no initialization side effects on import."""
+from firebase_config import initialize_firebase
 
-if not firebase_admin._apps:
-    cred = credentials.ApplicationDefault()
-    firebase_admin.initialize_app(cred)
 
-print("Firebase Admin initialized successfully")
+if __name__ == "__main__":
+    app = initialize_firebase()
+    print("Firebase Admin initialized" if app else "Firebase Admin not configured")
