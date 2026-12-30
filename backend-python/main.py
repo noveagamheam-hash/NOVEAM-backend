@@ -48,6 +48,7 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
     Request,
+    Query,
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -5797,27 +5798,22 @@ def activity_summary(authorization: Optional[str] = Header(default=None)):
 def list_organization_pages(
     page_type: Optional[str] = None,
     mine: bool = False,
-    q: str = "",
+    page_group: Optional[Literal["All", "Company", "Clinic", "Institute", "Studio", "Gym", "Other"]] = None,
+    q: str = Query(default="", max_length=200),
+    limit: int = Query(default=300, ge=1, le=300),
+    offset: int = Query(default=0, ge=0, le=100000),
     authorization: Optional[str] = Header(default=None),
 ):
     viewer, _ = current_user(authorization)
-    sql = "SELECT * FROM organization_pages WHERE 1=1"
-    args = []
-    if mine:
-        sql += ' AND owner_user_id=%s'
-        args.append(viewer["id"])
-    if page_type and page_type != "All":
-        sql += ' AND page_type=%s'
-        args.append(page_type)
-    if q.strip():
-        sql += ' AND (name ILIKE %s OR category ILIKE %s OR about ILIKE %s)'
-        term = "%" + q.strip() + "%"
-        args += [term, term, term]
-    sql += " ORDER BY id DESC LIMIT 300"
+    from page_directory import directory_query
+    sql, args = directory_query(viewer["id"], mine, page_type, q, limit, offset, page_group)
     with db() as conn:
         rows = conn.execute(sql, args).fetchall()
-    pages = [serialize_org_page(r, viewer["id"]) for r in rows]
-    return {"pages": pages}
+    has_more = len(rows) > limit
+    pages = [serialize_org_page(r, viewer["id"]) for r in rows[:limit]]
+    return {"pages": pages, "has_more": has_more,
+            "next_offset": offset + len(pages) if has_more else None}
+
 
 
 @app.get("/api/pages/{page_id}")
@@ -6962,7 +6958,8 @@ def delete_event(eid: int, authorization: Optional[str] = Header(default=None)):
 @app.get("/api/jobs")
 @logged_operation
 def list_jobs(
-    q: str = "",
+    page_group: Optional[Literal["All", "Company", "Clinic", "Institute", "Studio", "Gym", "Other"]] = None,
+    q: str = Query(default="", max_length=200),
     opportunity_type: str = "",
     mine: bool = False,
     authorization: Optional[str] = Header(default=None),
