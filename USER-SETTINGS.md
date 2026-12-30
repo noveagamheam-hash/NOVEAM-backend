@@ -23,3 +23,9 @@ Use the frontend and backend settings ZIPs together. They extend the supplied v1
 Run `python -m pytest -q test_user_settings.py test_policy_safety.py` in backend-python with `NOVEAM_TEST_DATABASE_URL` pointing to disposable local PostgreSQL. Tests use synthetic accounts and temporary schemas. For staging rollback, restore both original v1.6 packages. Leave the additive columns in place to retain saved preferences.
 
 Compatibility fix: GET settings uses defaults for absent new columns on older schemas. Apply migration 017 before writing the new preference fields. If authenticated requests still return 500, inspect the Render traceback for the exact database or application error.
+
+## Discoverable profiles by default
+
+New settings rows and settings API defaults now use public profile visibility. Completing onboarding creates a public settings row when none exists, including when no onboarding preferences were supplied. Preferences written during onboarding use the same database default. Existing saved public, connections, or private visibility is preserved, including on repeated completion.
+
+Apply backend-python/migrations/019_discoverable_profile_default.sql before deploying the updated API. Normal backend schema initialization also applies this default change. This migration changes the column default only; it does not publish existing accounts such as account 26. Those accounts can opt into Public (Discoverable) in Settings.

@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS user_onboarding (
 ALTER TABLE user_onboarding ADD COLUMN IF NOT EXISTS wizard_step INTEGER
     CHECK (wizard_step BETWEEN 1 AND 6);
 ALTER TABLE user_onboarding ADD COLUMN IF NOT EXISTS preferences JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE user_settings ALTER COLUMN profile_visibility SET DEFAULT 'public';
 ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS large_text INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS reduced_motion INTEGER NOT NULL DEFAULT 0;
 """
@@ -220,6 +221,13 @@ def install_onboarding_routes(app, db, current_user, onboarding_user=None):
                         SET updated_at=excluded.updated_at,{assignments}''',
                     (user['id'], datetime.now(timezone.utc).isoformat(), *values),
                 )
+            # Finishing setup creates a discoverable profile by default. Never
+            # overwrite visibility already saved by the account owner.
+            conn.execute(
+                '''INSERT INTO user_settings(user_id,profile_visibility,updated_at)
+                   VALUES(%s,'public',%s) ON CONFLICT(user_id) DO NOTHING''',
+                (user['id'], datetime.now(timezone.utc).isoformat()),
+            )
             row = conn.execute(
                 '''UPDATE user_onboarding SET step=3,skipped=%s,completed_at=CURRENT_TIMESTAMP,
                    updated_at=CURRENT_TIMESTAMP,revision=revision+1 WHERE user_id=%s RETURNING *''',
