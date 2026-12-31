@@ -29,6 +29,7 @@ import psycopg
 from psycopg.rows import dict_row
 import policy_safety
 import account_security
+from page_branding import page_branding_values
 from onboarding_backend import initialize_onboarding_database, install_onboarding_routes
 from professional_identity import initialize_professional_identity, validate_identity, save_identity, read_identity
 from push_backend import initialize_push_database, install_push_routes, enqueue_push, push_worker
@@ -588,6 +589,8 @@ class OrganizationPagePayload(NoveamModel):
     contact: str = Field(default="", max_length=500)
     services: str = Field(default="", max_length=2000)
 
+    photo_file_id: Optional[int] = Field(default=None, ge=1)
+    cover_file_id: Optional[int] = Field(default=None, ge=1)
 
 class OrganizationRolePayload(NoveamModel):
     role: str = Field(min_length=1, max_length=100)
@@ -1710,6 +1713,7 @@ def step19_init_db():
             CREATE INDEX IF NOT EXISTS idx_org_pages_type ON organization_pages(page_type);
             CREATE INDEX IF NOT EXISTS idx_org_roles_page ON organization_page_roles(page_id,id DESC);
             """)
+        conn.execute((Path(__file__).parent / "migrations/020_page_branding.sql").read_text(encoding="utf-8"))
 
 
 @logged_operation
@@ -1823,7 +1827,7 @@ def _page_post_permission(conn, page_id, user_id):
 def serialize_page_post(row, viewer_id):
     with db() as conn:
         page = conn.execute(
-            'SELECT id,name,page_type FROM organization_pages WHERE id=%s',
+            'SELECT id,name,page_type,photo_file_id FROM organization_pages WHERE id=%s',
             (row["page_id"],),
         ).fetchone()
         author = conn.execute(
@@ -1846,6 +1850,7 @@ def serialize_page_post(row, viewer_id):
             **dict(row),
             "page_name": page["name"],
             "page_type": page["page_type"],
+            "page_photo_file_id": page["photo_file_id"],
             "posted_by_username": author["username"] if author else "",
             "like_count": likes,
             "liked_by_me": liked,
@@ -2819,6 +2824,41 @@ def delete_file(file_id: int, authorization: Optional[str] = Header(default=None
     flush_file_cleanup()
 
 
+@app.post("/api/page-media/upload", status_code=201)
+@logged_operation(level=logging.INFO)
+def upload_page_branding(
+    kind: str = Form(...), upload: UploadFile = File(...),
+    authorization: Optional[str] = Header(default=None),
+):
+    viewer, _ = current_user(authorization)
+    if kind not in {"photo", "cover"}:
+        raise HTTPException(400, "kind must be photo or cover")
+    ctype = (upload.content_type or "").lower()
+    if ctype not in SOCIAL_IMAGE_TYPES:
+        raise HTTPException(415, "Page images must be PNG, JPG or WEBP.")
+    data = upload.file.read(MAX_UPLOAD_BYTES + 1)
+    if not data or len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413 if data else 400, "Image must be non-empty and at most 10 MB.")
+    _validate_upload(data, ctype)
+    stored = secrets.token_hex(24) + ALLOWED_UPLOAD_TYPES[ctype]
+    try:
+        if supabase_storage_client is not None:
+            upload_to_supabase(stored_name=stored, data=data, content_type=ctype)
+        else:
+            _stored_path(stored).write_bytes(data)
+        with db() as conn:
+            row = conn.execute(
+                """INSERT INTO uploaded_files(owner_user_id,category,original_name,stored_name,content_type,size_bytes,created_at)
+                VALUES(%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                (viewer["id"], "page_profile_photo" if kind == "photo" else "page_cover_photo",
+                 Path(upload.filename or kind).name[:255], stored, ctype, len(data), datetime.now(timezone.utc).isoformat()),
+            ).fetchone()
+        return {"id": row["id"], "kind": kind}
+    except BaseException:
+        cleanup_failed_upload(stored)
+        raise
+
+
 @app.post("/api/profile-media/upload", status_code=201)
 @logged_operation(level=logging.INFO)
 def upload_profile_media(
@@ -2895,6 +2935,14 @@ def authenticated_media(
             if _table_exists(conn, "page_posts")
             else None
         )
+        page_branding = (
+            conn.execute(
+                'SELECT 1 FROM organization_pages WHERE photo_file_id=%s OR cover_file_id=%s LIMIT 1',
+                (file_id, file_id),
+            ).fetchone()
+            if row and row["category"] in {"page_profile_photo", "page_cover_photo"}
+            else None
+        )
     if not row or row["content_type"] not in SOCIAL_POST_MEDIA_TYPES:
         raise HTTPException(status_code=404, detail="Media not found")
     allowed = row["owner_user_id"] == viewer["id"] or row["category"] in {
@@ -2903,7 +2951,7 @@ def authenticated_media(
     }
     if post and post_visible_to(post, viewer):
         allowed = True
-    if page_post:
+    if page_post or page_branding:
         allowed = True
     if not allowed:
         raise HTTPException(
@@ -3141,6 +3189,55 @@ def list_ranked_posts(
             )
 
         return {"posts": posts}
+
+def serialize_community_page_post(row, viewer):
+    from community_feed import page_post_for_community
+    post = serialize_page_post(row, viewer["id"])
+    attachment = None
+    if post.get("media_file_id"):
+        with db() as conn:
+            file = conn.execute(
+                'SELECT original_name,content_type,size_bytes FROM uploaded_files WHERE id=%s',
+                (post["media_file_id"],),
+            ).fetchone()
+        attachment = dict(file) if file else None
+    return page_post_for_community(post, attachment)
+
+
+@app.get("/api/community-feed")
+@logged_operation
+def community_feed(
+    mode: str = "personalized", authorization: Optional[str] = Header(default=None),
+):
+    from community_feed import merge_community_posts
+    viewer, _ = current_user(authorization)
+    if mode not in {"personalized", "following", "discovery", "chronological"}:
+        raise HTTPException(400, "Invalid feed mode")
+    personal = list_ranked_posts(mode=mode, authorization=authorization)["posts"]
+    query = """SELECT pp.* FROM page_posts pp
+        JOIN organization_pages p ON p.id=pp.page_id
+        WHERE p.page_type IN ('Company','Startup')"""
+    args = []
+    if mode == "following":
+        query += " AND EXISTS (SELECT 1 FROM organization_page_followers f WHERE f.page_id=pp.page_id AND f.user_id=%s)"
+        args.append(viewer["id"])
+    query += " ORDER BY pp.id DESC LIMIT 200"
+    with db() as conn:
+        rows = conn.execute(query, args).fetchall()
+    company = [serialize_community_page_post(row, viewer) for row in rows]
+    return {"posts": merge_community_posts(personal, company, mode)}
+
+
+@app.get("/api/page-posts/{post_id}")
+@logged_operation
+def get_community_page_post(post_id: int, authorization: Optional[str] = Header(default=None)):
+    viewer, _ = current_user(authorization)
+    with db() as conn:
+        row = conn.execute('SELECT * FROM page_posts WHERE id=%s', (post_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Page post not found")
+    return serialize_community_page_post(row, viewer)
+
 
 @app.get("/api/posts")
 @logged_operation
@@ -5849,10 +5946,11 @@ def create_organization_page(
     viewer, _ = current_user(authorization)
     now = datetime.now(timezone.utc).isoformat()
     with db() as conn:
+        photo_id, cover_id = page_branding_values(conn, payload, viewer["id"])
         cur = conn.execute(
             """
-            INSERT INTO organization_pages( owner_user_id,name,page_type,category, location,about,website,contact,services, created_at,updated_at )
-            VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+            INSERT INTO organization_pages( owner_user_id,name,page_type,category, location,about,website,contact,services, photo_file_id,cover_file_id,created_at,updated_at )
+            VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
             (
                 viewer["id"],
                 payload.name.strip(),
@@ -5863,6 +5961,8 @@ def create_organization_page(
                 payload.website.strip(),
                 payload.contact.strip(),
                 payload.services.strip(),
+                photo_id,
+                cover_id,
                 now,
                 now,
             ),
@@ -5904,10 +6004,11 @@ def update_organization_page(
             raise HTTPException(
                 403, "Only the Page owner, Admin or Editor can edit this Page"
             )
+        photo_id, cover_id = page_branding_values(conn, payload, viewer["id"], existing=row)
         conn.execute(
             """
             UPDATE organization_pages
-            SET name=%s,page_type=%s,category=%s, location=%s,about=%s,website=%s, contact=%s,services=%s,updated_at=%s
+            SET name=%s,page_type=%s,category=%s, location=%s,about=%s,website=%s, contact=%s,services=%s,photo_file_id=%s,cover_file_id=%s,updated_at=%s
             WHERE id=%s
             """,
             (
@@ -5919,6 +6020,8 @@ def update_organization_page(
                 payload.website.strip(),
                 payload.contact.strip(),
                 payload.services.strip(),
+                photo_id,
+                cover_id,
                 datetime.now(timezone.utc).isoformat(),
                 page_id,
             ),
