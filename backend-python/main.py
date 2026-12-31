@@ -632,6 +632,13 @@ class CommunityGroupPostCreate(NoveamModel):
     text: str = Field(min_length=1, max_length=5000)
 
 
+class CommunityGroupSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: str = Field(min_length=2, max_length=100)
+    description: str = Field(default="", max_length=1000)
+    privacy: Literal["public", "private"] = "public"
+
+
 class CommunityGroupCommentCreate(NoveamModel):
     text: str = Field(min_length=1, max_length=1000)
 
@@ -4963,6 +4970,25 @@ def incoming_direct_calls(authorization: Optional[str] = Header(default=None)):
         return {"calls": [dict(x) for x in rows]}
 
 
+@app.get("/api/communication/direct-calls/{call_id}")
+@logged_operation
+def direct_call_status(
+    call_id: int, response: Response, authorization: Optional[str] = Header(default=None)
+):
+    user, _ = current_user(authorization)
+    response.headers["Cache-Control"] = "no-store"
+    with db() as conn:
+        call = conn.execute(
+            """SELECT id,caller_user_id,callee_user_id,call_type,status,meeting_id,created_at,answered_at,ended_at
+               FROM communication_direct_calls WHERE id=%s
+               AND (caller_user_id=%s OR callee_user_id=%s)""",
+            (call_id, user["id"], user["id"]),
+        ).fetchone()
+    if not call:
+        raise HTTPException(404, "Call not found")
+    return dict(call)
+
+
 @app.post("/api/communication/direct-calls/{call_id}/action")
 @logged_operation(level=logging.INFO)
 def direct_call_action(
@@ -4974,7 +5000,7 @@ def direct_call_action(
     now = datetime.now(timezone.utc).isoformat()
     with db() as conn:
         c = conn.execute(
-            'SELECT * FROM communication_direct_calls WHERE id=%s', (call_id,)
+            'SELECT * FROM communication_direct_calls WHERE id=%s FOR UPDATE', (call_id,)
         ).fetchone()
         if not c or u["id"] not in (c["caller_user_id"], c["callee_user_id"]):
             raise HTTPException(404, "Call not found")
@@ -6233,6 +6259,12 @@ def add_page_member(
             raise HTTPException(400, "The Page owner already has full access")
         if role == "Admin" and payload.role == "Admin":
             raise HTTPException(403, "Only the Page owner can appoint another Admin")
+        existing = conn.execute(
+            'SELECT role FROM organization_page_members WHERE page_id=%s AND user_id=%s',
+            (page_id, user["id"]),
+        ).fetchone()
+        if role == "Admin" and existing and existing["role"] == "Admin":
+            raise HTTPException(403, "Only the Page owner can manage Admin roles")
         conn.execute(
             """
             INSERT INTO organization_page_members( page_id,user_id,role, added_by_user_id,created_at )
@@ -6638,6 +6670,60 @@ def create_group(
         )
         g = conn.execute('SELECT * FROM community_groups WHERE id=%s', (gid,)).fetchone()
         return _group_json(conn, g, u["id"])
+
+
+@app.put("/api/groups/{gid}")
+@logged_operation(level=logging.INFO)
+def update_group_settings(
+    gid: int, payload: CommunityGroupSettings, response: Response,
+    authorization: Optional[str] = Header(default=None),
+):
+    user, _ = current_user(authorization)
+    response.headers["Cache-Control"] = "no-store"
+    with db() as conn:
+        group, role = _group_access(conn, gid, user["id"])
+        if role not in ("owner", "admin"):
+            raise HTTPException(403, "Only the group owner or admin can edit settings")
+        conn.execute(
+            'UPDATE community_groups SET name=%s,description=%s,privacy=%s WHERE id=%s',
+            (payload.name, payload.description, payload.privacy, gid),
+        )
+        group = conn.execute('SELECT * FROM community_groups WHERE id=%s', (gid,)).fetchone()
+        result = _group_json(conn, group, user["id"])
+    audit(user["id"], "group.settings.update", f"group:{gid}")
+    return result
+
+
+@app.delete("/api/groups/{gid}", status_code=204)
+@logged_operation(level=logging.INFO)
+def delete_group(gid: int, authorization: Optional[str] = Header(default=None)):
+    user, _ = current_user(authorization)
+    with db() as conn:
+        group, _ = _group_access(conn, gid, user["id"])
+        if group["owner_user_id"] != user["id"]:
+            raise HTTPException(403, "Only the group owner can delete this group")
+        conn.execute('DELETE FROM community_groups WHERE id=%s', (gid,))
+    audit(user["id"], "group.delete", f"group:{gid}")
+
+
+@app.delete("/api/groups/{gid}/members/{uid}", status_code=204)
+@logged_operation(level=logging.INFO)
+def remove_group_member(gid: int, uid: int, authorization: Optional[str] = Header(default=None)):
+    user, _ = current_user(authorization)
+    with db() as conn:
+        group, role = _group_access(conn, gid, user["id"])
+        if role not in ("owner", "admin"):
+            raise HTTPException(403, "Admin permission required")
+        target = _group_role(conn, gid, uid)
+        if not target:
+            raise HTTPException(404, "Member not found")
+        if uid == group["owner_user_id"] or target == "owner":
+            raise HTTPException(403, "The group owner cannot be removed")
+        if target == "admin" and role != "owner":
+            raise HTTPException(403, "Only the owner can remove admins")
+        conn.execute('DELETE FROM community_group_members WHERE group_id=%s AND user_id=%s', (gid, uid))
+        conn.execute('DELETE FROM community_group_join_requests WHERE group_id=%s AND user_id=%s', (gid, uid))
+    audit(user["id"], "group.member.remove", f"group:{gid}:user:{uid}")
 
 
 @app.post("/api/groups/{gid}/join")
@@ -8743,9 +8829,10 @@ def get_blocked_accounts(response: Response, authorization: Optional[str] = Head
 @app.put("/api/settings/me")
 @logged_operation(level=logging.INFO)
 def update_user_settings(
-    payload: UserSettingsUpdate, authorization: Optional[str] = Header(default=None)
+    payload: UserSettingsUpdate, response: Response, authorization: Optional[str] = Header(default=None)
 ):
     user, _ = current_user(authorization)
+    response.headers["Cache-Control"] = "no-store"
     if payload.theme not in {"system", "light", "dark"}:
         raise HTTPException(status_code=400, detail="Invalid theme")
     if payload.profile_visibility not in {"public", "connections", "private"}:

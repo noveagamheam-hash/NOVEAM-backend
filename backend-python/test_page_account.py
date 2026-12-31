@@ -85,6 +85,34 @@ class PageAccountTests(unittest.TestCase):
             result = route_function('_page_post_permission', scope)(None, 4, 7)
             self.assertEqual(result[2], role in ('Owner','Admin','Editor'))
 
+    def test_admin_cannot_demote_existing_admin_through_add_member(self):
+        from types import SimpleNamespace
+        calls = []
+        class Result:
+            def __init__(self, row):
+                self.row = row
+            def fetchone(self):
+                return self.row
+        class Connection:
+            def execute(self, sql, args=()):
+                calls.append(sql)
+                if 'FROM users' in sql:
+                    return Result({'id': 9, 'username': 'otheradmin', 'full_name': 'Other Admin'})
+                if 'SELECT role' in sql:
+                    return Result({'role': 'Admin'})
+                raise AssertionError('Unexpected write')
+        @contextmanager
+        def db():
+            yield Connection()
+        scope = dict(db=db, current_user=lambda auth: ({'id': 7}, None),
+                     _page_and_permission=lambda *args: ({'owner_user_id': 1}, 'Admin'),
+                     HTTPException=HttpError)
+        with self.assertRaises(HttpError) as error:
+            route_function('add_page_member', scope)(
+                4, SimpleNamespace(username='otheradmin', role='Editor'), 'synthetic')
+        self.assertEqual(error.exception.status_code, 403)
+        self.assertFalse(any('INSERT' in sql for sql in calls))
+
 
 if __name__ == '__main__':
     unittest.main()
